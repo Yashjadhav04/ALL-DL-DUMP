@@ -1,0 +1,102 @@
+from torchvision.transforms import transforms
+from torchvision import transforms, datasets
+from data_aug.view_generator import ContrastiveLearningViewGenerator
+from exceptions.exceptions import InvalidDatasetSelection
+from PIL import Image
+import numpy as np
+import torch
+import os
+from pathlib import Path
+
+class ContrastiveLearningDataset:
+    def __init__(self, root_folder):
+        self.root_folder = root_folder
+    
+    def _create_local_dataset(self, n_views, subset_percent=100.0, seed=None):
+        """Create a dataset from local directory"""
+        
+        class FastLocalDataset(torch.utils.data.Dataset):
+            def __init__(self, root_dir, transform, subset_percent=100.0, seed=None):
+                self.root_dir = Path(root_dir)
+                self.transform = transform
+                self.image_paths = []
+                
+                print(f"Scanning for images in {self.root_dir}...")
+                
+                # Fast glob for images
+                extensions = ['*.jpg', '*.jpeg', '*.png']
+                for ext in extensions:
+                    self.image_paths.extend([str(p) for p in self.root_dir.glob(ext)])
+                
+                # If empty, try 'train' subdirectory
+                if not self.image_paths:
+                    train_dir = self.root_dir / 'train'
+                    if train_dir.exists():
+                        print(f"Checking subdirectory: {train_dir}")
+                        for ext in extensions:
+                            self.image_paths.extend([str(p) for p in train_dir.glob(ext)])
+                
+                self.image_paths.sort()
+                print(f"Found {len(self.image_paths)} images")
+                
+                if subset_percent < 100.0:
+                    import random
+                    if seed is not None:
+                        random.seed(seed)
+                    num_samples = int(len(self.image_paths) * subset_percent / 100.0)
+                    self.image_paths = random.sample(self.image_paths, num_samples)
+                    print(f"Using a subset of {len(self.image_paths)} samples ({subset_percent}%)")
+            
+            def __len__(self):
+                return len(self.image_paths)
+            
+            def __getitem__(self, idx):
+                img_path = self.image_paths[idx]
+                try:
+                    with open(img_path, 'rb') as f:
+                        pil_img = Image.open(f).convert('RGB')
+                    views = self.transform(pil_img)
+                    return views, 0
+                except Exception as e:
+                    print(f"Error loading image {img_path}: {e}")
+                    pil_img = Image.new('RGB', (96, 96))
+                    views = self.transform(pil_img)
+                    return views, 0
+        
+        # Use YOUR data path
+        data_path = Path('/scratch/yj3076/content/train/data')
+        if not data_path.exists():
+            data_path = Path(self.root_folder)
+        
+        print(f"Using data path: {data_path}")
+        
+        transform = ContrastiveLearningViewGenerator(
+            self.get_simclr_pipeline_transform(96), n_views
+        )
+        return FastLocalDataset(data_path, transform, subset_percent, seed)
+    
+    @staticmethod
+    def get_simclr_pipeline_transform(size, s=1):
+        """Return SimCLR augmentation transformations"""
+        color_jitter = transforms.ColorJitter(0.8 * s, 0.8 * s, 0.8 * s, 0.2 * s)
+        data_transforms = transforms.Compose([
+            transforms.RandomResizedCrop(size=size),
+            transforms.RandomHorizontalFlip(),
+            transforms.RandomApply([color_jitter], p=0.8),
+            transforms.RandomGrayscale(p=0.2),
+            transforms.GaussianBlur(kernel_size=int(0.1 * size) | 1, sigma=(0.1, 2.0)),
+            transforms.ToTensor()
+        ])
+        return data_transforms
+    
+    def get_dataset(self, name, n_views, subset_percent=100.0, seed=None, **kwargs):
+        valid_datasets = {
+            'local': lambda: self._create_local_dataset(n_views, subset_percent, seed)
+        }
+        
+        try:
+            dataset_fn = valid_datasets[name]
+        except KeyError:
+            raise InvalidDatasetSelection()
+        else:
+            return dataset_fn()
